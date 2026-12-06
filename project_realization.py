@@ -1,66 +1,19 @@
-import time
+import pyspark.sql.functions as F
 
 from pyspark.sql import DataFrame, SparkSession
-from pyspark.sql.functions import col, from_json, lit, struct, to_json
 from pyspark.sql.types import LongType, StringType, StructField, StructType
 
+from config import (
+    APP_NAME,
+    CHECKPOINT_LOCATION,
+    FEEDBACK_COLUMNS,
+    INCOMING_MESSAGE_SCHEMA,
+    KAFKA_SETTINGS,
+    POSTGRES_LOCAL_SETTINGS,
+    POSTGRES_REMOTE_SETTINGS,
+    SPARK_JARS_PACKAGES,
+)
 
-# --- Конфигурация ---
-
-KAFKA_SETTINGS = {
-    'bootstrap_servers': 'kafka-bootstrap.de.education-services.ru:9094',
-    'user': 'ep-kafka-13daec12d7be4fe8826dbf9559738f51-g1',
-    'password': 'lLMKQHontFp8WbLxfR5ThBVxu0ayofLF',
-    'topic_in': 'student.topic.ep-kafka-13daec12d7be4fe8826dbf9559738f51-g1',
-    'topic_out': 'student.topic.ep-kafka-13daec12d7be4fe8826dbf9559738f51-g1.output',
-}
-
-POSTGRES_LOCAL_SETTINGS = {
-    'url': 'jdbc:postgresql://localhost:5432/de',
-    'user': 'jovyan',
-    'password': 'jovyan',
-    'table': 'subscribers_feedback',
-}
-
-POSTGRES_REMOTE_SETTINGS = {
-    'url': 'jdbc:postgresql://rc1a-fswjkpli01zafgjm.mdb.yandexcloud.net:6432/de',
-    'user': 'student',
-    'password': 'de-student',
-    'table': 'subscribers_restaurants',
-}
-
-CHECKPOINT_LOCATION = 'checkpoint_location'
-
-SPARK_JARS_PACKAGES = ','.join([
-    'org.apache.spark:spark-sql-kafka-0-10_2.12:3.3.0',
-    'org.postgresql:postgresql:42.4.0',
-])
-
-APP_NAME = 'RestaurantSubscribeStreamingService'
-
-INCOMING_MESSAGE_SCHEMA = StructType([
-    StructField('restaurant_id', StringType()),
-    StructField('adv_campaign_id', StringType()),
-    StructField('adv_campaign_content', StringType()),
-    StructField('adv_campaign_owner', StringType()),
-    StructField('adv_campaign_owner_contact', StringType()),
-    StructField('adv_campaign_datetime_start', LongType()),
-    StructField('adv_campaign_datetime_end', LongType()),
-    StructField('datetime_created', LongType()),
-])
-
-FEEDBACK_COLUMNS = [
-    'restaurant_id',
-    'adv_campaign_id',
-    'adv_campaign_content',
-    'adv_campaign_owner',
-    'adv_campaign_owner_contact',
-    'adv_campaign_datetime_start',
-    'adv_campaign_datetime_end',
-    'datetime_created',
-    'client_id',
-    'trigger_datetime_created',
-]
 
 
 # --- Функции чтения ---
@@ -74,7 +27,7 @@ def create_spark_session(app_name: str, spark_jars_packages: str) -> SparkSessio
             .getOrCreate())
 
 
-def build_kafka_read_options(kafka_settings: dict) -> dict:
+def build_kafka_options(kafka_settings: dict) -> dict:
     """Собирает общие опции подключения к Kafka (используются и для чтения, и для записи)."""
     jaas_config = ('org.apache.kafka.common.security.scram.ScramLoginModule required '
                    f'username="{kafka_settings["user"]}" '
@@ -87,12 +40,10 @@ def build_kafka_read_options(kafka_settings: dict) -> dict:
     }
 
 
-def read_kafka_stream(spark: SparkSession,
-                      kafka_settings: dict,
-                      topic: str) -> DataFrame:
+def read_kafka_stream(spark: SparkSession, kafka_settings: dict, topic: str) -> DataFrame:
     """Читает поток сообщений из топика Kafka."""
     read_stream_df = spark.readStream.format('kafka')
-    for option, value in build_kafka_read_options(kafka_settings).items():
+    for option, value in build_kafka_options(kafka_settings).items():
         read_stream_df = read_stream_df.option(option, value)
     return read_stream_df.option('subscribe', topic).load()
 
@@ -112,24 +63,32 @@ def read_restaurant_subscribers(spark: SparkSession, postgres_settings: dict) ->
 
 # --- Функции обработки ---
 
-def parse_campaign_messages(raw_stream_df: DataFrame, current_time_utc: int) -> DataFrame:
-    """Десериализует JSON из value и оставляет только актуальные акции."""
+def parse_campaign_messages(raw_stream_df: DataFrame,
+                            incoming_message_schema: StructType) -> DataFrame:
+    """Десериализует JSON из value и оставляет только актуальные акции.
+
+    Время берётся функцией Spark current_timestamp(): она вычисляется на исполнителе
+    для каждого микробатча, поэтому фильтр актуальности не «застывает» на старте.
+    """
+    current_ts_utc = F.unix_timestamp(F.current_timestamp())
+
     return (raw_stream_df
-            .withColumn('value', col('value').cast(StringType()))
-            .withColumn('event', from_json(col('value'), INCOMING_MESSAGE_SCHEMA))
+            .withColumn('value', F.col('value').cast(StringType()))
+            .withColumn('event', F.from_json(F.col('value'), incoming_message_schema))
             .select('event.*')
-            .filter((col('adv_campaign_datetime_start') < current_time_utc)
-                    & (col('adv_campaign_datetime_end') > current_time_utc)))
+            .filter((F.col('adv_campaign_datetime_start') < current_ts_utc)
+                    & (F.col('adv_campaign_datetime_end') > current_ts_utc)))
 
 
 def join_campaigns_with_subscribers(campaigns_df: DataFrame,
                                     subscribers_df: DataFrame,
-                                    current_time_utc: int) -> DataFrame:
+                                    feedback_columns: list) -> DataFrame:
     """Размножает акции на подписчиков и добавляет время срабатывания."""
     return (campaigns_df
             .join(subscribers_df, 'restaurant_id')
-            .withColumn('trigger_datetime_created', lit(current_time_utc))
-            .select(*FEEDBACK_COLUMNS))
+            .withColumn('trigger_datetime_created',
+                        F.unix_timestamp(F.current_timestamp()).cast(LongType()))
+            .select(*feedback_columns))
 
 
 # --- Функции записи ---
@@ -137,7 +96,7 @@ def join_campaigns_with_subscribers(campaigns_df: DataFrame,
 def write_batch_to_postgres(batch_df: DataFrame, postgres_settings: dict) -> None:
     """Записывает батч в таблицу фидбэков локального PostgreSQL."""
     (batch_df
-     .withColumn('feedback', lit(None).cast(StringType()))
+     .withColumn('feedback', F.lit(None).cast(StringType()))
      .write
      .format('jdbc')
      .option('url', postgres_settings['url'])
@@ -149,15 +108,15 @@ def write_batch_to_postgres(batch_df: DataFrame, postgres_settings: dict) -> Non
      .save())
 
 
-def write_batch_to_kafka(batch_df: DataFrame, kafka_settings: dict) -> None:
+def write_batch_to_kafka(batch_df: DataFrame, kafka_settings: dict,
+                         feedback_columns: list) -> None:
     """Сериализует триггеры в JSON и отправляет в выходной топик Kafka."""
     (batch_df
-     .withColumn('value', to_json(struct(*FEEDBACK_COLUMNS)))
+     .withColumn('value', F.to_json(F.struct(*feedback_columns)))
      .select('value')
      .write
      .format('kafka')
-     # опции записи собираем из тех же настроек, что и для чтения
-     .options(**build_kafka_read_options(kafka_settings))
+     .options(**build_kafka_options(kafka_settings))
      .option('topic', kafka_settings['topic_out'])
      .save())
 
@@ -167,7 +126,7 @@ def foreach_batch_function(batch_df: DataFrame, batch_id: int) -> None:
     batch_df.persist()
     try:
         write_batch_to_postgres(batch_df, POSTGRES_LOCAL_SETTINGS)
-        write_batch_to_kafka(batch_df, KAFKA_SETTINGS)
+        write_batch_to_kafka(batch_df, KAFKA_SETTINGS, FEEDBACK_COLUMNS)
     finally:
         batch_df.unpersist()
 
@@ -175,15 +134,13 @@ def foreach_batch_function(batch_df: DataFrame, batch_id: int) -> None:
 # --- Сборка пайплайна ---
 
 def main() -> None:
-    current_time_utc = int(round(time.time()))
-
     spark = create_spark_session(APP_NAME, SPARK_JARS_PACKAGES)
 
     raw_stream_df = read_kafka_stream(spark, KAFKA_SETTINGS, KAFKA_SETTINGS['topic_in'])
-    actual_campaigns_df = parse_campaign_messages(raw_stream_df, current_time_utc)
+    actual_campaigns_df = parse_campaign_messages(raw_stream_df, INCOMING_MESSAGE_SCHEMA)
     subscribers_df = read_restaurant_subscribers(spark, POSTGRES_REMOTE_SETTINGS)
     result_df = join_campaigns_with_subscribers(actual_campaigns_df, subscribers_df,
-                                                current_time_utc)
+                                                FEEDBACK_COLUMNS)
 
     (result_df.writeStream
      .foreachBatch(foreach_batch_function)
